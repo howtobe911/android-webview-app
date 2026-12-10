@@ -48,6 +48,8 @@ class ChallengeWebViewActivity : ComponentActivity() {
     }
 
     private lateinit var webView: WebView
+    // A new Activity/WebView instance is a new preview launch; a resumed Activity is not.
+    private var activityPreviewLaunchId = java.util.UUID.randomUUID().toString()
     private lateinit var bridge: ChallengeAppBridge
     private lateinit var bridgeTransport: SecureBridgeTransport
     private val networkRecoveryMonitor by lazy {
@@ -84,6 +86,8 @@ class ChallengeWebViewActivity : ComponentActivity() {
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             bridge.onNotificationPermissionResult(granted)
+            com.second.risedie.challengeapp.push.PushTokenRegistrar.synchronizePermission(applicationContext)
+            if (granted) com.second.risedie.challengeapp.push.PushTokenRegistrar.activateIfPermitted(applicationContext)
         }
 
     private val fileChooserLauncher =
@@ -102,6 +106,9 @@ class ChallengeWebViewActivity : ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Configuration recreation is the same app launch, not a fresh preview session.
+        activityPreviewLaunchId = savedInstanceState?.getString("activity_preview_launch_id")
+            ?: activityPreviewLaunchId
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_challenge_webview)
 
@@ -191,6 +198,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
         super.onResume()
         isInForeground = true
         createNotificationChannel()
+        com.second.risedie.challengeapp.push.PushTokenRegistrar.synchronizePermission(applicationContext)
         bridge.onHostResumed()
         networkRecoveryMonitor.start()
     }
@@ -357,6 +365,17 @@ class ChallengeWebViewActivity : ComponentActivity() {
                 super.onPageFinished(view, url)
                 trustedDocumentReady = url != null && url == view?.url && isAllowedInternalUrl(Uri.parse(url))
                 if (trustedDocumentReady) bridgeTransport.attachDocument(url)
+                // The JS page can be restored with old sessionStorage. Reset only on a new
+                // native WebView instance, and reload only if an old preview was active.
+                if (trustedDocumentReady) {
+                    val launchJson = JSONObject.quote(activityPreviewLaunchId)
+                    val resetPreview = """(function(){try{var k='grafit.activityPreview.nativeLaunch.v1';var n=$launchJson;if(sessionStorage.getItem(k)===n)return false;var old=false;for(var i=sessionStorage.length-1;i>=0;i--){var key=sessionStorage.key(i);if(key&&key.indexOf('grafit.activityPreview.session.v1:')===0){sessionStorage.removeItem(key);old=true;}}sessionStorage.setItem(k,n);return old;}catch(e){return false;}})()"""
+                    view?.evaluateJavascript(resetPreview) { didReset ->
+                        if (didReset == "true" && !isFinishing && !isDestroyed && view === webView) {
+                            webView.reload()
+                        }
+                    }
+                }
                 if (BuildConfig.DEBUG) Log.d(LOG_TAG, "webview:onPageFinished url=$url")
                 notifyBridgeReady()
             }
@@ -508,6 +527,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("activity_preview_launch_id", activityPreviewLaunchId)
         webView.saveState(outState)
         super.onSaveInstanceState(outState)
     }

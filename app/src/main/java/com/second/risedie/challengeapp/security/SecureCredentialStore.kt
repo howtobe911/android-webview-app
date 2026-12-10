@@ -29,7 +29,7 @@ class SecureCredentialStore(context: Context) {
         check(readAccessToken() == accessToken && readRefreshToken() == refreshToken) { "Secure session readback failed" }
         prefs.edit().remove(KEY_CIPHERTEXT).remove(KEY_IV).remove(KEY_REFRESH_CIPHERTEXT).remove(KEY_REFRESH_IV).commit()
         clearLegacyTokens()
-
+    
         }
     }
 
@@ -65,7 +65,7 @@ class SecureCredentialStore(context: Context) {
         persistEncrypted(token, KEY_CIPHERTEXT, KEY_IV)
         check(decryptStored(KEY_CIPHERTEXT, KEY_IV) == token) { "Secure access-token readback failed" }
         clearLegacyTokens()
-
+    
         }
     }
 
@@ -82,7 +82,7 @@ class SecureCredentialStore(context: Context) {
         }
         clearLegacyTokens()
         return legacy
-
+    
         }
     }
 
@@ -91,7 +91,7 @@ class SecureCredentialStore(context: Context) {
         synchronized(CREDENTIAL_LOCK) {
         prefs.edit().remove(KEY_CIPHERTEXT).remove(KEY_IV).remove(KEY_SESSION).remove(KEY_SESSION_IV).commit()
         clearLegacyTokens()
-
+    
         }
     }
 
@@ -105,7 +105,7 @@ class SecureCredentialStore(context: Context) {
         }
         persistEncrypted(token, KEY_REFRESH_CIPHERTEXT, KEY_REFRESH_IV)
         check(decryptStored(KEY_REFRESH_CIPHERTEXT, KEY_REFRESH_IV) == token) { "Secure refresh-token readback failed" }
-
+    
         }
     }
 
@@ -118,7 +118,7 @@ class SecureCredentialStore(context: Context) {
     fun clearRefreshToken() {
         synchronized(CREDENTIAL_LOCK) {
         prefs.edit().remove(KEY_REFRESH_CIPHERTEXT).remove(KEY_REFRESH_IV).remove(KEY_SESSION).remove(KEY_SESSION_IV).commit()
-
+    
         }
     }
 
@@ -132,7 +132,7 @@ class SecureCredentialStore(context: Context) {
             .remove(KEY_DAY_CLOSE_ACK).remove(KEY_DAY_CLOSE_ACK_IV)
             .commit()
         clearLegacyTokens()
-
+    
         }
     }
 

@@ -82,6 +82,9 @@
             </intent-filter>
         </service>
 
+        <!-- Avoid creating an FCM installation before the authenticated push setup. -->
+        <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false" />
+        <meta-data android:name="firebase_analytics_collection_enabled" android:value="false" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="grafit_general" />

@@ -18,9 +18,10 @@ class PushTokenRegistrationWorker(
         if (runAttemptCount >= MAX_ATTEMPTS) return@withContext Result.failure()
 
         val fcmToken = inputData.getString(KEY_FCM_TOKEN).orEmpty()
+        val clear = inputData.getBoolean(KEY_CLEAR_PUSH, false)
         val (accessToken, apiBase) = PushTokenRegistrar.credentials(applicationContext)
             ?: return@withContext Result.success()
-        if (fcmToken.isBlank()) return@withContext Result.success()
+        if (fcmToken.isBlank() && !clear) return@withContext Result.success()
 
         val connection = runCatching {
             (URL("$apiBase/api/v1/me/device/push-token").openConnection() as HttpURLConnection).apply {
@@ -33,7 +34,7 @@ class PushTokenRegistrationWorker(
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "application/json")
                 outputStream.use {
-                    it.write(JSONObject().put("token", fcmToken).toString().toByteArray(Charsets.UTF_8))
+                    it.write(JSONObject().put("token", if (clear) JSONObject.NULL else fcmToken).toString().toByteArray(Charsets.UTF_8))
                 }
             }
         }.getOrElse { return@withContext Result.retry() }
@@ -58,5 +59,6 @@ class PushTokenRegistrationWorker(
     companion object {
         private const val MAX_ATTEMPTS = 5
         const val KEY_FCM_TOKEN = "fcm_token"
+        const val KEY_CLEAR_PUSH = "clear_push"
     }
 }
