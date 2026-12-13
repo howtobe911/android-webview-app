@@ -2,6 +2,7 @@ package com.second.risedie.challengeapp.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -27,6 +28,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
+import androidx.lifecycle.Lifecycle
 import com.second.risedie.challengeapp.BuildConfig
 import com.second.risedie.challengeapp.R
 import com.second.risedie.challengeapp.bridge.SecureBridgeTransport
@@ -104,11 +106,19 @@ class ChallengeWebViewActivity : ComponentActivity() {
         }
 
     @SuppressLint("SetJavaScriptEnabled")
+    private var rendererLost = false
+    private var rendererAutoRetryUsed = false
+    private var rendererRestarting = false
+    private var rendererRecoveryRoute: String? = null
+    private var rendererRecoveryDialog: AlertDialog? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Configuration recreation is the same app launch, not a fresh preview session.
         activityPreviewLaunchId = savedInstanceState?.getString("activity_preview_launch_id")
             ?: activityPreviewLaunchId
+        rendererAutoRetryUsed = savedInstanceState?.getBoolean("renderer_auto_retry_used") == true
+        rendererRecoveryRoute = savedInstanceState?.getString("renderer_recovery_route")
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_challenge_webview)
 
@@ -164,30 +174,40 @@ class ChallengeWebViewActivity : ComponentActivity() {
         Thread {
             runCatching { NativeAuthSession(applicationContext).restoreWebSession() }
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (isFinishing || isDestroyed || rendererLost) return@runOnUiThread
                 webSessionRestored = true
-                if (savedInstanceState == null) {
-                    val launchUrl = Uri.parse(BuildConfig.APP_WEB_URL)
-                        .buildUpon()
-                        .appendQueryParameter("app_version", BuildConfig.VERSION_NAME)
-                        .appendQueryParameter("app_build", BuildConfig.VERSION_CODE.toString())
-                        .build()
-                        .toString()
-                    val resolvedLaunchUrl = resolvePushLaunchUrl(launchUrl, intent)
-                    if (BuildConfig.DEBUG) Log.d(LOG_TAG, "webview:loadUrl url=$resolvedLaunchUrl")
-                    webView.loadUrl(resolvedLaunchUrl)
-                } else {
-                    val restored = webView.restoreState(savedInstanceState)
-                    if (restored == null || !TrustedWebOrigin.isTrustedUrl(webView.url)) webView.loadUrl(BuildConfig.APP_WEB_URL)
-                    pendingInternalRoute?.let { navigateInternalOrLoad(it) }
+                val home = Uri.parse(BuildConfig.APP_WEB_URL).buildUpon()
+                    .appendQueryParameter("app_version", BuildConfig.VERSION_NAME)
+                    .appendQueryParameter("app_build", BuildConfig.VERSION_CODE.toString())
+                when {
+                    savedInstanceState?.getBoolean("renderer_resume_fresh") == true -> {
+                        val route = rendererRecoveryRoute?.let { Uri.parse(it) }
+                        if (route != null) {
+                            home.encodedPath(route.encodedPath)
+                            route.getQueryParameter("id")?.let { home.appendQueryParameter("id", it) }
+                        }
+                        // A fresh GET of a known display page; never restore POST history.
+                        webView.loadUrl(home.build().toString())
+                    }
+                    savedInstanceState == null -> {
+                        val launchUrl = resolvePushLaunchUrl(home.build().toString(), intent)
+                        if (BuildConfig.DEBUG) Log.d(LOG_TAG, "webview:loadUrl url=$launchUrl")
+                        webView.loadUrl(launchUrl)
+                    }
+                    else -> {
+                        val restored = webView.restoreState(savedInstanceState)
+                        if (restored == null || !TrustedWebOrigin.isTrustedUrl(webView.url)) webView.loadUrl(BuildConfig.APP_WEB_URL)
+                        pendingInternalRoute?.let { navigateInternalOrLoad(it) }
+                    }
                 }
                 pendingInternalRoute = null
             }
         }.start()
 
         onBackPressedDispatcher.addCallback(this) {
+            if (rendererLost) { presentRendererRecovery(); return@addCallback }
             webView.evaluateJavascript("Boolean(window.GrafitModal && window.GrafitModal.closeTop())") { closed ->
-                if (closed != "true") {
+                if (!rendererLost && !isDestroyed && closed != "true") {
                     if (webView.canGoBack()) webView.goBack() else finish()
                 }
             }
@@ -201,6 +221,52 @@ class ChallengeWebViewActivity : ComponentActivity() {
         com.second.risedie.challengeapp.push.PushTokenRegistrar.synchronizePermission(applicationContext)
         bridge.onHostResumed()
         networkRecoveryMonitor.start()
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        window.decorView.post { presentRendererRecovery() }
+    }
+
+    private fun presentRendererRecovery() {
+        if (!rendererLost || rendererRestarting || isFinishing || isDestroyed ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        if (!rendererAutoRetryUsed) {
+            rendererAutoRetryUsed = true
+            restartAfterRendererLoss(rendererRecoveryRoute)
+            return
+        }
+        if (rendererRecoveryDialog?.isShowing == true) return
+        rendererRecoveryDialog = AlertDialog.Builder(this)
+            .setTitle("Не удалось восстановить экран")
+            .setMessage("Можно повторить или открыть главный экран GraFit.")
+            .setCancelable(false)
+            .setPositiveButton("Повторить") { _, _ -> restartAfterRendererLoss(rendererRecoveryRoute) }
+            .setNegativeButton("На главную") { _, _ -> restartAfterRendererLoss(null) }
+            .show()
+    }
+
+    private fun restartAfterRendererLoss(route: String?) {
+        if (!rendererLost || rendererRestarting || isFinishing || isDestroyed) return
+        rendererRestarting = true
+        rendererRecoveryRoute = route
+        recreate()
+    }
+
+    private fun rememberRendererRecoveryRoute(url: String): String? {
+        val origin = TrustedWebOrigin.canonicalOrigin(BuildConfig.APP_WEB_URL) ?: return null
+        if (TrustedWebOrigin.canonicalOrigin(url) != origin) return null
+        val current = Uri.parse(url)
+        val route = when (current.encodedPath) {
+            "/web", "/web/profile", "/web/challenges" -> current.encodedPath
+            "/web/challenges/show", "/web/challenges/participants", "/web/challenges/challenge" -> {
+                val id = current.getQueryParameter("id")?.takeIf { it.matches(Regex("[1-9][0-9]{0,18}")) }
+                    ?: return null
+                "${current.encodedPath}?id=$id"
+            }
+            else -> null
+        }
+        return route
     }
 
     override fun onStop() {
@@ -218,6 +284,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
     }
 
     private fun navigateInternalOrLoad(rawRoute: String) {
+        if (rendererLost) return
         val route = sanitizePushRoute(rawRoute) ?: return
         // A push arriving during cold auth restore is consumed by the initial load.
         if (!webSessionRestored) { pendingInternalRoute = route; return }
@@ -228,7 +295,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
         if (!isAllowedInternalUrl(Uri.parse(url))) return
         val navigationId = ++internalNavigationSequence
         val fallback = {
-            if (navigationId == internalNavigationSequence && !isFinishing && !isDestroyed) webView.loadUrl(url)
+            if (!rendererLost && navigationId == internalNavigationSequence && !isFinishing && !isDestroyed) webView.loadUrl(url)
         }
         val current = webView.url
         if (!trustedDocumentReady || current == null || !isAllowedInternalUrl(Uri.parse(current))) {
@@ -344,6 +411,22 @@ class ChallengeWebViewActivity : ComponentActivity() {
             }
         }
         target.webViewClient = object : WebViewClient() {
+            override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                if (view !== webView || rendererLost) return true
+                rendererLost = true
+                trustedDocumentReady = false
+                internalNavigationSequence++
+                fileChooserCallback = null
+                if (BuildConfig.GRAFIT_TELEMETRY_ENABLED && detail?.didCrash() == true) {
+                    runCatching { com.second.risedie.challengeapp.observability.DiagnosticOutbox.record(applicationContext, "render_process_gone") }
+                }
+                runCatching { bridgeTransport.dispose() }
+                (view?.parent as? android.view.ViewGroup)?.removeView(view)
+                view?.destroy()
+                window.decorView.post { presentRendererRecovery() }
+                return true
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url ?: return true
                 if (!request.isForMainFrame) return true
@@ -353,6 +436,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                if (rendererLost) return
                 trustedDocumentReady = false
                 bridgeTransport.invalidateDocument()
                 fileChooserCallback?.onReceiveValue(null)
@@ -362,16 +446,20 @@ class ChallengeWebViewActivity : ComponentActivity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (rendererLost) return
                 super.onPageFinished(view, url)
                 trustedDocumentReady = url != null && url == view?.url && isAllowedInternalUrl(Uri.parse(url))
-                if (trustedDocumentReady) bridgeTransport.attachDocument(url)
+                if (trustedDocumentReady) {
+                    rendererRecoveryRoute = url?.let { rememberRendererRecoveryRoute(it) }
+                    bridgeTransport.attachDocument(url)
+                }
                 // The JS page can be restored with old sessionStorage. Reset only on a new
                 // native WebView instance, and reload only if an old preview was active.
                 if (trustedDocumentReady) {
                     val launchJson = JSONObject.quote(activityPreviewLaunchId)
                     val resetPreview = """(function(){try{var k='grafit.activityPreview.nativeLaunch.v1';var n=$launchJson;if(sessionStorage.getItem(k)===n)return false;var old=false;for(var i=sessionStorage.length-1;i>=0;i--){var key=sessionStorage.key(i);if(key&&key.indexOf('grafit.activityPreview.session.v1:')===0){sessionStorage.removeItem(key);old=true;}}sessionStorage.setItem(k,n);return old;}catch(e){return false;}})()"""
                     view?.evaluateJavascript(resetPreview) { didReset ->
-                        if (didReset == "true" && !isFinishing && !isDestroyed && view === webView) {
+                        if (didReset == "true" && !rendererLost && !isFinishing && !isDestroyed && view === webView) {
                             webView.reload()
                         }
                     }
@@ -385,6 +473,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
                 request: WebResourceRequest?,
                 error: WebResourceError?,
             ) {
+                if (rendererLost) return
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
                     trustedDocumentReady = false
@@ -412,6 +501,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
             })();
         """.trimIndent()
 
+        if (rendererLost) return
         webView.post {
             if (trustedDocumentReady && TrustedWebOrigin.isTrustedUrl(webView.url) && bridge.hasNativeSession() && !isFinishing && !isDestroyed) {
                 webView.evaluateJavascript(script, null)
@@ -434,6 +524,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
             })();
         """.trimIndent()
 
+        if (rendererLost) return
         webView.post {
             if (sessionGeneration == NativeAuthSession.sessionGeneration() && trustedDocumentReady && TrustedWebOrigin.isTrustedUrl(webView.url) && bridge.hasNativeSession() && !isFinishing && !isDestroyed) {
                 webView.evaluateJavascript(script, null)
@@ -487,6 +578,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
             })();
         """.trimIndent()
 
+        if (rendererLost) return
         webView.post {
             if (trustedDocumentReady && TrustedWebOrigin.isTrustedUrl(webView.url) && bridge.hasNativeSession() && !isFinishing && !isDestroyed) {
                 webView.evaluateJavascript(script, null)
@@ -496,6 +588,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
 
     private fun notifyBridgeReady() {
         val script = "window.dispatchEvent(new CustomEvent('grafit-native-bridge-ready'));true;"
+        if (rendererLost) return
         webView.post {
             if (trustedDocumentReady && TrustedWebOrigin.isTrustedUrl(webView.url) && bridge.hasNativeSession() && !isFinishing && !isDestroyed) {
                 webView.evaluateJavascript(script, null)
@@ -528,20 +621,26 @@ class ChallengeWebViewActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("activity_preview_launch_id", activityPreviewLaunchId)
-        webView.saveState(outState)
+        outState.putBoolean("renderer_auto_retry_used", rendererAutoRetryUsed)
+        outState.putString("renderer_recovery_route", rendererRecoveryRoute)
+        outState.putBoolean("renderer_resume_fresh", rendererLost)
+        if (!rendererLost) webView.saveState(outState)
         super.onSaveInstanceState(outState)
     }
 
     override fun onDestroy() {
+        rendererRecoveryDialog?.dismiss()
         networkRecoveryMonitor.stop()
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
-        bridgeTransport.dispose()
+        if (!rendererLost) bridgeTransport.dispose()
+        if (!rendererLost) {
         webView.stopLoading()
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = WebViewClient()
-        bridge.dispose()
         webView.destroy()
+        }
+        bridge.dispose()
         super.onDestroy()
     }
 }

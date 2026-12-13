@@ -52,6 +52,7 @@ android {
 
         val billingChannel = providers.gradleProperty("GRAFIT_DISTRIBUTION_CHANNEL").orElse("disabled").get()
         require(billingChannel in setOf("disabled", "direct", "play")) { "Invalid GRAFIT_DISTRIBUTION_CHANNEL" }
+        buildConfigField("boolean", "GRAFIT_TELEMETRY_ENABLED", providers.gradleProperty("GRAFIT_TELEMETRY_ENABLED").orElse("false").get().toBoolean().toString())
         buildConfigField("String", "BILLING_CHANNEL", "\"$billingChannel\"")
         buildConfigField("String", "APP_WEB_URL", "\"https://second.risedie.ru/web\"")
         buildConfigField(
