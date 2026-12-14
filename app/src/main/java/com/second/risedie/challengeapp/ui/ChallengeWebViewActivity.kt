@@ -30,6 +30,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.Lifecycle
 import com.second.risedie.challengeapp.BuildConfig
+import com.second.risedie.challengeapp.observability.DiagnosticOutbox
 import com.second.risedie.challengeapp.R
 import com.second.risedie.challengeapp.bridge.SecureBridgeTransport
 import com.second.risedie.challengeapp.bridge.ChallengeAppBridge
@@ -111,12 +112,49 @@ class ChallengeWebViewActivity : ComponentActivity() {
     private var rendererRestarting = false
     private var rendererRecoveryRoute: String? = null
     private var rendererRecoveryDialog: AlertDialog? = null
+    private val diagnosticHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var diagnosticGeneration = 0
+    private var mainFrameFailed = false
+    private var recoveryAwaitingProof = false
+    private var rendererSuspected = false
+    private val diagnosticTick = object : Runnable {
+        override fun run() {
+            if (!BuildConfig.GRAFIT_TELEMETRY_ENABLED || !isInForeground || isDestroyed || isFinishing) return
+            if (trustedDocumentReady && !rendererLost) {
+                val generation = ++diagnosticGeneration
+                val target = webView
+                var responded = false
+                target.evaluateJavascript("Boolean(document.body && document.body.childElementCount > 0 && document.readyState !== 'loading')") { result ->
+                    if (generation == diagnosticGeneration && isInForeground && target === webView && !rendererLost) {
+                        responded = true
+                        if (result == "true") {
+                            DiagnosticOutbox.record(applicationContext, "foreground_ready")
+                            if (recoveryAwaitingProof || rendererSuspected) DiagnosticOutbox.record(applicationContext, "render_recovered")
+                            if (mainFrameFailed) DiagnosticOutbox.record(applicationContext, "main_frame_recovered")
+                            recoveryAwaitingProof = false; rendererSuspected = false; mainFrameFailed = false
+                        } else {
+                            DiagnosticOutbox.record(applicationContext, "render_unresponsive")
+                            rendererSuspected = true
+                        }
+                    }
+                }
+                diagnosticHandler.postDelayed({
+                    if (!responded && generation == diagnosticGeneration && isInForeground && trustedDocumentReady && target === webView && !rendererLost) {
+                        DiagnosticOutbox.record(applicationContext, "render_unresponsive")
+                        rendererSuspected = true
+                    }
+                }, 8000)
+            }
+            diagnosticHandler.postDelayed(this, 60000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Configuration recreation is the same app launch, not a fresh preview session.
         activityPreviewLaunchId = savedInstanceState?.getString("activity_preview_launch_id")
             ?: activityPreviewLaunchId
+        recoveryAwaitingProof = savedInstanceState?.getBoolean("diagnostic_recovery_pending") == true
         rendererAutoRetryUsed = savedInstanceState?.getBoolean("renderer_auto_retry_used") == true
         rendererRecoveryRoute = savedInstanceState?.getString("renderer_recovery_route")
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -217,6 +255,8 @@ class ChallengeWebViewActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isInForeground = true
+        diagnosticHandler.removeCallbacks(diagnosticTick)
+        if (BuildConfig.GRAFIT_TELEMETRY_ENABLED) diagnosticHandler.postDelayed(diagnosticTick, 10000)
         createNotificationChannel()
         com.second.risedie.challengeapp.push.PushTokenRegistrar.synchronizePermission(applicationContext)
         bridge.onHostResumed()
@@ -271,6 +311,8 @@ class ChallengeWebViewActivity : ComponentActivity() {
 
     override fun onStop() {
         isInForeground = false
+        diagnosticGeneration++
+        diagnosticHandler.removeCallbacksAndMessages(null)
         bridge.onHostStopped()
         super.onStop()
     }
@@ -414,6 +456,9 @@ class ChallengeWebViewActivity : ComponentActivity() {
             override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
                 if (view !== webView || rendererLost) return true
                 rendererLost = true
+                diagnosticGeneration++
+                recoveryAwaitingProof = detail?.didCrash() == true
+                if (!recoveryAwaitingProof) DiagnosticOutbox.record(applicationContext, "render_system_evicted")
                 trustedDocumentReady = false
                 internalNavigationSequence++
                 fileChooserCallback = null
@@ -437,6 +482,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 if (rendererLost) return
+                diagnosticGeneration++
                 trustedDocumentReady = false
                 bridgeTransport.invalidateDocument()
                 fileChooserCallback?.onReceiveValue(null)
@@ -476,6 +522,9 @@ class ChallengeWebViewActivity : ComponentActivity() {
                 if (rendererLost) return
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
+                    diagnosticGeneration++
+                    mainFrameFailed = true
+                    DiagnosticOutbox.record(applicationContext, "main_frame_failed")
                     trustedDocumentReady = false
                     bridgeTransport.invalidateDocument()
                     dispatchJavascriptEvent(
@@ -622,6 +671,7 @@ class ChallengeWebViewActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("activity_preview_launch_id", activityPreviewLaunchId)
         outState.putBoolean("renderer_auto_retry_used", rendererAutoRetryUsed)
+        outState.putBoolean("diagnostic_recovery_pending", recoveryAwaitingProof || rendererSuspected)
         outState.putString("renderer_recovery_route", rendererRecoveryRoute)
         outState.putBoolean("renderer_resume_fresh", rendererLost)
         if (!rendererLost) webView.saveState(outState)
@@ -629,6 +679,8 @@ class ChallengeWebViewActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        diagnosticGeneration++
+        diagnosticHandler.removeCallbacksAndMessages(null)
         rendererRecoveryDialog?.dismiss()
         networkRecoveryMonitor.stop()
         fileChooserCallback?.onReceiveValue(null)

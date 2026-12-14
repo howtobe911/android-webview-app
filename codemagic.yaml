@@ -14,7 +14,7 @@ workflows:
       - name: Build reproducible release APK
         script: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon clean app:assembleRelease
+          ./gradlew --no-daemon clean -PGRAFIT_TELEMETRY_ENABLED=true app:assembleRelease
     artifacts:
       - app/build/outputs/apk/release/*.apk
 
@@ -46,6 +46,7 @@ workflows:
           chmod +x ./gradlew
           KEYSTORE_PATH="$PWD/app/keystore.jks"
           ./gradlew --no-daemon clean \
+            -PGRAFIT_TELEMETRY_ENABLED=true \
             -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
             -Pandroid.injected.signing.store.password="$CM_KEYSTORE_PASSWORD" \
             -Pandroid.injected.signing.key.alias="$CM_KEY_ALIAS" \

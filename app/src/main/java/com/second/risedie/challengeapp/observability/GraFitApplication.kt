@@ -24,8 +24,8 @@ class GraFitApplication : Application() {
             val exits = getSystemService(ActivityManager::class.java).getHistoricalProcessExitReasons(null, 0, 5)
             exits.filter { it.timestamp > last }.forEach {
                 when (it.reason) {
-                    ApplicationExitInfo.REASON_ANR -> DiagnosticOutbox.record(this, "native_anr")
-                    ApplicationExitInfo.REASON_CRASH_NATIVE -> DiagnosticOutbox.record(this, "native_crash")
+                    ApplicationExitInfo.REASON_ANR -> DiagnosticOutbox.record(this, "native_anr", it.timestamp / 1000)
+                    ApplicationExitInfo.REASON_CRASH_NATIVE -> DiagnosticOutbox.record(this, "native_crash", it.timestamp / 1000)
                 }
             }
             preferences.edit().putLong("last_exit_checked", System.currentTimeMillis()).apply()
