@@ -37,8 +37,13 @@ class ForegroundHealthSyncEngine(
 
     @Volatile private var foreground = false
     @Volatile private var loopJob: Job? = null
+    @Volatile private var receiptPollJob: Job? = null
+    private var receiptPollBatchId = 0L
+    private var receiptPollAttempts = 0
 
     fun configure(token: String, apiBase: String, sourceId: Long) {
+        val previous = HealthSyncConfigStore(appContext).load()
+        if (previous?.sourceId != sourceId) appStartRequested.set(false)
         coordinator.configure(token, apiBase, sourceId)
     }
 
@@ -80,6 +85,11 @@ class ForegroundHealthSyncEngine(
             .put("reason", normalizedReason)
     }
 
+    fun invalidatePermissionScope() {
+        appStartRequested.set(false)
+        HealthSyncCadence(appContext).invalidateReadScope()
+    }
+
     fun onAppForeground(reason: String = "app_resume") {
         val wasForeground = foreground
         foreground = true
@@ -92,6 +102,10 @@ class ForegroundHealthSyncEngine(
         foreground = false
         loopJob?.cancel()
         loopJob = null
+        receiptPollJob?.cancel()
+        receiptPollJob = null
+        receiptPollBatchId = 0L
+        receiptPollAttempts = 0
         logger.info("lifecycle", COMPONENT, "app_background")
     }
 
@@ -140,6 +154,7 @@ class ForegroundHealthSyncEngine(
         activeRequestId = requestId
         try {
         val sessionGeneration = NativeAuthSession.sessionGeneration()
+        val expectedSourceId = HealthSyncConfigStore(appContext).load()?.sourceId
         emit(JSONObject()
             .put("type", "started")
             .put("request_id", requestId)
@@ -172,16 +187,55 @@ class ForegroundHealthSyncEngine(
                 .put("synced_at", Instant.now().toString())
         }
         if (sessionGeneration != NativeAuthSession.sessionGeneration()) return@withLock JSONObject().put("type", "session_changed").put("fresh", false)
+        if (expectedSourceId != HealthSyncConfigStore(appContext).load()?.sourceId) {
+            appStartRequested.set(false)
+            val changed = JSONObject().put("type", "source_changed").put("success", false)
+                .put("fresh", false).put("request_id", requestId).put("reason", reason)
+                .put("source_id", expectedSourceId ?: JSONObject.NULL)
+            emit(changed)
+            return@withLock changed
+        }
+        if (normalizedRetryNeeded(reason, result)) appStartRequested.set(false)
         if (result.optBoolean("fresh", false)) {
             setLastSuccessfulSyncAt(Instant.now())
             logger.info(requestId, COMPONENT, "last_success_persisted")
         }
         emit(result)
+        scheduleReceiptPoll(result)
         result
         } finally {
             activeRequestId = null
         }
     }
+
+    private fun scheduleReceiptPoll(result: JSONObject) {
+        receiptPollJob?.cancel()
+        receiptPollJob = null
+        val batchId = result.optLong("aggregate_batch_id", 0L)
+        if (!foreground || result.optString("type") !in setOf("queued", "partial_sync") || batchId <= 0L) {
+            receiptPollBatchId = 0L
+            receiptPollAttempts = 0
+            return
+        }
+        if (batchId != receiptPollBatchId) {
+            receiptPollBatchId = batchId
+            receiptPollAttempts = 0
+        }
+        val interval = maxOf((15_000L shl receiptPollAttempts.coerceIn(0, 3)).coerceAtMost(120_000L), result.optLong("retry_after_ms", 0L))
+        receiptPollAttempts = (receiptPollAttempts + 1).coerceAtMost(3)
+        val generation = NativeAuthSession.sessionGeneration()
+        val sourceId = HealthSyncConfigStore(appContext).load()?.sourceId
+        receiptPollJob = scope.launch {
+            delay(interval)
+            if (foreground && generation == NativeAuthSession.sessionGeneration() &&
+                sourceId != null && HealthSyncConfigStore(appContext).load()?.sourceId == sourceId) {
+                requestForegroundSync("receipt_poll")
+            }
+        }
+    }
+
+    private fun normalizedRetryNeeded(reason: String, result: JSONObject): Boolean =
+        reason == "app_start" && !result.optBoolean("fresh", false)
 
     private fun setLastSuccessfulSyncAt(value: Instant) {
         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

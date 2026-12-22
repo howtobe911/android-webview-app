@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.ext.SdkExtensions
 import android.provider.Settings
 import android.util.Log
@@ -24,6 +25,8 @@ import com.second.risedie.challengeapp.push.PushTokenRegistrar
 import com.second.risedie.challengeapp.security.NativeAuthSession
 import com.second.risedie.challengeapp.security.SecureCredentialStore
 import com.second.risedie.challengeapp.security.TrustedWebOrigin
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +39,8 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -55,6 +60,17 @@ class ChallengeAppBridge(
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val permissionFlowInProgress = AtomicBoolean(false)
     private val notificationPermissionInProgress = AtomicBoolean(false)
+    private val physicalPermissionInProgress = AtomicBoolean(false)
+    private val permissionStateLock = Any()
+    private var permissionRefreshEpoch = 0L
+    private var permissionRefreshRunning = false
+    private var lastPermissionCheckElapsed = 0L
+    private var lastMetricScope: String? = null
+    // App-private random identifier, not an Android hardware identifier. Auto
+    // backup is disabled in Manifest; a new install has a new identifier.
+    private val activityInstallationId: String = context.getSharedPreferences("grafit_activity_installation", Context.MODE_PRIVATE).let { prefs ->
+        prefs.getString("id", null) ?: UUID.randomUUID().toString().also { prefs.edit().putString("id", it).apply() }
+    }
     private val permissionStateChecked = AtomicBoolean(false)
     private val stepSourceEvidenceRefreshInProgress = AtomicBoolean(false)
     private val stepSourceEvidenceChecked = AtomicBoolean(false)
@@ -69,7 +85,18 @@ class ChallengeAppBridge(
     private val healthSyncLogger = HealthSyncLogger(context)
     private val healthRepository = HealthConnectRepository(context, healthSyncLogger)
     private val liveStepTracker = LiveStepTracker(context)
-    private val foregroundSyncEngine = ForegroundHealthSyncEngine(context, liveStepTracker) { eventJson -> onActivitySyncJavascript(eventJson) }
+    private val foregroundSyncEngine = ForegroundHealthSyncEngine(context, liveStepTracker) { eventJson ->
+        onActivitySyncJavascript(eventJson)
+        // Provider discovery is diagnostic: only inspect it after an exact current
+        // aggregate receipt, never compete with the first useful HC read.
+        val result = runCatching { JSONObject(eventJson) }.getOrNull()
+        if (result?.optBoolean("receipt_verified", false) == true && !onDeviceStepsSupported() && !stepSourceEvidenceChecked.get()) {
+            bridgeScope.launch {
+                val permission = JSONObject(cachedPermissionPayload)
+                if (permissionStateChecked.get() && permission.optBoolean("steps_read_granted", false)) refreshActivitySourceEvidenceAndNotify()
+            }
+        }
+    }
     private val nativeAuthSession = NativeAuthSession(context)
 
     @Volatile
@@ -347,8 +374,22 @@ class ChallengeAppBridge(
     }
 
     fun getPermissionState(): String {
-        refreshPermissionState(notifyJavascript = false, enqueueNativeSync = false)
+        val shouldRefresh = synchronized(permissionStateLock) {
+            val age = SystemClock.elapsedRealtime() - lastPermissionCheckElapsed
+            !permissionRefreshRunning && (lastPermissionCheckElapsed == 0L ||
+                age >= (if (permissionStateChecked.get()) 10_000L else 1_000L))
+        }
+        if (shouldRefresh) refreshPermissionState(notifyJavascript = true, enqueueNativeSync = false, coalesce = true)
         return cachedPermissionPayload
+    }
+
+    private fun invalidatePermissionCheck() = synchronized(permissionStateLock) {
+        permissionRefreshEpoch++
+        permissionRefreshRunning = false
+        lastPermissionCheckElapsed = 0L
+        permissionStateChecked.set(false)
+        cachedPermissionPayload = JSONObject(cachedPermissionPayload).put("state_checked", false)
+            .put("permission_revision", permissionRefreshEpoch).toString()
     }
 
     fun requestActivityPermissions(): String {
@@ -357,8 +398,7 @@ class ChallengeAppBridge(
 
         // Compatibility wrapper for explicit user actions: request only the next missing layer.
         // It intentionally does not chain multiple system dialogs; the coordinator owns sequencing.
-        if (!isActivityRecognitionGranted()) return requestPhysicalActivityPermission()
-        liveStepTracker.start()
+        if (isActivityRecognitionGranted()) liveStepTracker.start()
         return requestHealthSourcePermissions()
     }
 
@@ -367,29 +407,29 @@ class ChallengeAppBridge(
         emitDebugEvent("permissions:physical:request", mapOf("activityRecognitionGranted" to isActivityRecognitionGranted()))
 
         if (isActivityRecognitionGranted()) {
-            liveStepTracker.start()
-            val payload = permissionPayload(
-                available = true,
-                granted = healthConnectGrantedFromCache(),
-                pending = false,
-                message = "Разрешение на физическую активность уже выдано.",
-            )
-            cachedPermissionPayload = payload
-            return payload
+            if (hasNativeSession()) liveStepTracker.start()
+            return JSONObject(cachedPermissionPayload).put("physical_activity_granted", true)
+                .put("physical_activity_pending", false).toString()
         }
-
-        val payload = permissionPayload(
-            available = true,
-            granted = false,
-            pending = true,
-            message = "Запрашиваем системное разрешение на физическую активность.",
-        )
-        cachedPermissionPayload = payload
-        onLaunchActivityRecognitionPermission()
-        return payload
+        if (!physicalPermissionInProgress.compareAndSet(false, true)) {
+            return JSONObject(cachedPermissionPayload).put("physical_activity_pending", true).toString()
+        }
+        return try {
+            onLaunchActivityRecognitionPermission()
+            JSONObject(cachedPermissionPayload).put("physical_activity_pending", true).toString()
+        } catch (error: Throwable) {
+            physicalPermissionInProgress.set(false)
+            JSONObject(cachedPermissionPayload).put("physical_activity_pending", false)
+                .put("message", "Не удалось открыть разрешение физической активности.").toString()
+        }
     }
 
-    fun requestHealthSourcePermissions(): String {
+    fun requestHealthSourcePermissions(mode: String = "all"): String {
+        val requested = when (mode) {
+            "steps" -> setOf(healthRepository.stepsReadPermission)
+            "run" -> setOf(healthRepository.distanceReadPermission, healthRepository.exerciseReadPermission)
+            else -> healthRepository.dataPermissions
+        }
         healthSyncLogger.info("permissions", "bridge", "data_permission_requested")
         logDebug("permissions:source:request", mapOf("sdkStatus" to sdkStatus()))
         emitDebugEvent("permissions:source:request", mapOf("sdkStatus" to sdkStatus()))
@@ -402,22 +442,14 @@ class ChallengeAppBridge(
         }
 
         if (!permissionFlowInProgress.compareAndSet(false, true)) {
-            val payload = permissionPayload(
-                available = true,
-                granted = false,
-                pending = true,
-                message = "Окно разрешений уже открыто. Подтверди доступ и вернись в приложение.",
-            )
-            cachedPermissionPayload = payload
-            return payload
+            return JSONObject(cachedPermissionPayload)
+                .put("pending", permissionRequestStage.get() == PermissionRequestStage.DATA)
+                .put("message", "Другое системное окно разрешений уже открыто.").toString()
         }
-
-        val pendingPayload = permissionPayload(
-            available = true,
-            granted = false,
-            pending = true,
-            message = "Проверяем разрешения и открываем окно Health Connect при необходимости.",
-        )
+        permissionRequestStage.set(PermissionRequestStage.DATA)
+        invalidatePermissionCheck()
+        val pendingPayload = JSONObject(cachedPermissionPayload).put("pending", true)
+            .put("message", "Проверяем разрешения Health Connect.").toString()
         cachedPermissionPayload = pendingPayload
 
         bridgeScope.launch {
@@ -425,44 +457,31 @@ class ChallengeAppBridge(
                 val client = healthClient
                 if (client == null) {
                     permissionFlowInProgress.set(false)
-                    val payload = unavailablePayload(sdkStatus())
-                    cachedPermissionPayload = payload
-                    onNotifyJavascript(payload)
+                    permissionRequestStage.set(PermissionRequestStage.NONE)
+                    refreshPermissionState(notifyJavascript = true, enqueueNativeSync = false)
                     return@launch
                 }
 
                 val grantedPermissions = safeGrantedPermissions(client)
-                if (grantedPermissions.containsAll(healthRepository.dataPermissions)) {
+                if (grantedPermissions.containsAll(requested)) {
                     permissionFlowInProgress.set(false)
-                    val grantedPayload = permissionPayload(
-                        available = true,
-                        granted = true,
-                        pending = false,
-                        message = "Разрешения Health Connect уже выданы.",
-                        backgroundSupported = healthRepository.isBackgroundReadAvailable(),
-                        backgroundGranted = grantedPermissions.contains(healthRepository.backgroundReadPermission),
-                    )
-                    cachedPermissionPayload = grantedPayload
-                    onNotifyJavascript(grantedPayload)
-                    refreshActivitySourceEvidenceAndNotify(force = true)
+                    permissionRequestStage.set(PermissionRequestStage.NONE)
+                    refreshPermissionState(notifyJavascript = true, enqueueNativeSync = true, forceSourceEvidence = true)
                     return@launch
                 }
 
-                permissionRequestStage.set(PermissionRequestStage.DATA)
                 val intent = PermissionController.createRequestPermissionResultContract()
-                    .createIntent(activity, healthRepository.dataPermissions)
+                    .createIntent(activity, requested - grantedPermissions)
                 onLaunchPermissions(intent)
+            } catch (error: CancellationException) {
+                permissionFlowInProgress.set(false)
+                permissionRequestStage.set(PermissionRequestStage.NONE)
+                throw error
             } catch (error: Throwable) {
                 logError("permissions:source:request:error", error)
                 permissionFlowInProgress.set(false)
-                val payload = permissionPayload(
-                    available = true,
-                    granted = false,
-                    pending = false,
-                    message = error.message ?: "Не удалось открыть окно разрешений Health Connect.",
-                )
-                cachedPermissionPayload = payload
-                onNotifyJavascript(payload)
+                permissionRequestStage.set(PermissionRequestStage.NONE)
+                refreshPermissionState(notifyJavascript = true, enqueueNativeSync = false)
             }
         }
 
@@ -470,28 +489,20 @@ class ChallengeAppBridge(
     }
 
     fun onPermissionsFlowFinished() {
-        bridgeScope.launch {
-            healthSyncLogger.info("permissions", "bridge", "permission_flow_finished_callback")
-            val completedStage = permissionRequestStage.getAndSet(PermissionRequestStage.NONE)
-            permissionFlowInProgress.set(false)
-            val granted = healthRepository.grantedPermissions()
-            val dataGranted = granted.containsAll(healthRepository.dataPermissions)
-            healthSyncLogger.info("permissions", "bridge", "permission_result", JSONObject()
-                .put("stage", completedStage.name)
-                .put("data_granted", dataGranted)
-                .put("background_granted", granted.contains(healthRepository.backgroundReadPermission)))
-
-            if (completedStage == PermissionRequestStage.DATA && dataGranted) {
-                healthClient?.let { refreshActivitySourceEvidenceAndNotify(force = true) }
-            }
-
-            refreshPermissionState(notifyJavascript = true, enqueueNativeSync = false)
-        }
+        val completedStage = permissionRequestStage.getAndSet(PermissionRequestStage.NONE)
+        permissionFlowInProgress.set(false)
+        healthSyncLogger.info("permissions", "bridge", "permission_flow_finished_callback",
+            JSONObject().put("stage", completedStage.name))
+        // Invalidate before any asynchronous permission read. A callback is not
+        // evidence of granted permissions; refresh with the permission controller.
+        refreshPermissionState(notifyJavascript = true, enqueueNativeSync = true, forceSourceEvidence = completedStage == PermissionRequestStage.DATA)
     }
 
     fun requestBackgroundReadPermission(): String {
         healthSyncLogger.info("permissions", "bridge", "background_permission_requested")
         val supported = healthRepository.isBackgroundReadAvailable()
+        if (permissionFlowInProgress.get()) return JSONObject(cachedPermissionPayload)
+            .put("message", "Другое системное окно разрешений уже открыто.").toString()
         if (!supported) {
             return backgroundPermissionPayload(false, false, false, "Фоновое чтение не поддерживается устройством.")
         }
@@ -503,7 +514,12 @@ class ChallengeAppBridge(
         )
         cachedPermissionPayload = payload
         bridgeScope.launch {
-            if (!requestBackgroundReadPermissionInternal()) {
+            val launched = runCatching { requestBackgroundReadPermissionInternal() }.getOrElse {
+                permissionFlowInProgress.set(false)
+                permissionRequestStage.set(PermissionRequestStage.NONE)
+                false
+            }
+            if (!launched) {
                 refreshPermissionState(notifyJavascript = true, enqueueNativeSync = false)
             }
         }
@@ -513,7 +529,7 @@ class ChallengeAppBridge(
     private suspend fun requestBackgroundReadPermissionInternal(): Boolean {
         if (!healthRepository.isBackgroundReadAvailable()) return false
         val granted = healthRepository.grantedPermissions()
-        if (!granted.containsAll(healthRepository.dataPermissions)) return false
+        if (!healthRepository.canReadAnyMetric(granted)) return false
         if (granted.contains(healthRepository.backgroundReadPermission)) {
             refreshPermissionState(notifyJavascript = true, enqueueNativeSync = false)
             return false
@@ -564,26 +580,17 @@ class ChallengeAppBridge(
     }
 
     fun onActivityRecognitionPermissionResult(granted: Boolean) {
+        physicalPermissionInProgress.set(false)
         healthSyncLogger.info("permissions", "bridge", "activity_recognition_result", JSONObject().put("granted", granted))
         if (granted && hasNativeSession()) liveStepTracker.start() else liveStepTracker.stop()
-        val payload = permissionPayload(
-            available = sdkStatus() == HealthConnectClient.SDK_AVAILABLE,
-            granted = healthConnectGrantedFromCache(),
-            pending = false,
-            message = if (granted) {
-                "Системное разрешение на физическую активность получено."
-            } else {
-                "Системное разрешение на физическую активность не выдано."
-            },
-        )
-        cachedPermissionPayload = payload
-        onNotifyJavascript(payload)
+        refreshPermissionState(notifyJavascript = true, enqueueNativeSync = true)
         emitDebugEvent("permissions:activity_recognition_result", mapOf("granted" to granted))
     }
 
     fun onHostResumed() {
         if (hasNativeSession() && isActivityRecognitionGranted()) liveStepTracker.start() else liveStepTracker.stop()
         foregroundSyncEngine.onAppBackground()
+        invalidatePermissionCheck()
         emitDebugEvent("host:resumed", mapOf("activityRecognitionGranted" to isActivityRecognitionGranted(), "sdkStatus" to sdkStatus()))
         refreshPermissionState(notifyJavascript = true, enqueueNativeSync = true, forceSourceEvidence = true)
         try { onPrerequisitesJavascript(activityPrerequisitesPayload().toString()) } catch (_: Throwable) {}
@@ -651,8 +658,18 @@ class ChallengeAppBridge(
         }
     }
 
-    private fun refreshPermissionState(notifyJavascript: Boolean, enqueueNativeSync: Boolean, forceSourceEvidence: Boolean = false) {
+    private fun refreshPermissionState(notifyJavascript: Boolean, enqueueNativeSync: Boolean, forceSourceEvidence: Boolean = false, coalesce: Boolean = false) {
+        val epoch = synchronized(permissionStateLock) {
+            if (coalesce && permissionRefreshRunning) return
+            permissionRefreshRunning = true
+            permissionRefreshEpoch++
+            permissionStateChecked.set(false)
+            cachedPermissionPayload = JSONObject(cachedPermissionPayload).put("state_checked", false)
+                .put("permission_revision", permissionRefreshEpoch).toString()
+            permissionRefreshEpoch
+        }
         bridgeScope.launch {
+            var checked = true
             val payload = try {
                 val status = sdkStatus()
                 if (status != HealthConnectClient.SDK_AVAILABLE) {
@@ -660,13 +677,12 @@ class ChallengeAppBridge(
                 } else {
                     val client = healthClient
                     if (client == null) {
+                        checked = false
                         permissionPayload(false, false, false, "Health Connect не инициализировался.")
                     } else {
                         val grantedPermissions = safeGrantedPermissions(client)
                         val dataGranted = grantedPermissions.containsAll(healthRepository.dataPermissions)
-                        if (grantedPermissions.contains(healthRepository.stepsReadPermission)) {
-                            refreshActivitySourceEvidence(force = forceSourceEvidence)
-                        } else {
+                        if (!grantedPermissions.contains(healthRepository.stepsReadPermission)) {
                             stepSourceEvidenceChecked.set(false)
                             stepDataObserved.set(false)
                             distanceDataObserved.set(false)
@@ -678,35 +694,56 @@ class ChallengeAppBridge(
                         permissionPayload(
                             available = true,
                             granted = dataGranted,
-                            pending = permissionFlowInProgress.get(),
+                            pending = permissionFlowInProgress.get() && permissionRequestStage.get() == PermissionRequestStage.DATA,
                             message = when {
-                                !isActivityRecognitionGranted() -> "Системное разрешение на физическую активность ещё не выдано."
                                 dataGranted -> "Разрешения Health Connect получены."
+                                healthRepository.canReadAnyMetric(grantedPermissions) -> "Доступна часть показателей Health Connect."
                                 else -> "Разрешения Health Connect на шаги, дистанцию и тренировки пока не выданы."
                             },
                             backgroundSupported = healthRepository.isBackgroundReadAvailable(),
                             backgroundGranted = grantedPermissions.contains(healthRepository.backgroundReadPermission),
+                            metricPermissions = grantedPermissions,
                         )
                     }
                 }
+            } catch (error: CancellationException) {
+                synchronized(permissionStateLock) { if (epoch == permissionRefreshEpoch) permissionRefreshRunning = false }
+                throw error
             } catch (error: Throwable) {
+                checked = false
                 permissionPayload(false, false, false, error.message ?: "Не удалось проверить состояние Health Connect.")
             }
-            permissionStateChecked.set(true)
-            val checkedPayload = runCatching { JSONObject(payload).put("state_checked", true).toString() }.getOrDefault(payload)
-            cachedPermissionPayload = checkedPayload
-            val permissionState = runCatching { JSONObject(checkedPayload) }.getOrNull()
+            val checkedPayload = synchronized(permissionStateLock) {
+                if (epoch != permissionRefreshEpoch) return@launch
+                permissionRefreshRunning = false
+                lastPermissionCheckElapsed = SystemClock.elapsedRealtime()
+                permissionStateChecked.set(checked)
+                JSONObject(payload).put("state_checked", checked).put("permission_revision", epoch).toString()
+                    .also { cachedPermissionPayload = it }
+            }
+            val permissionState = JSONObject(checkedPayload)
+            var metricScopeChanged = false
+            if (checked && permissionState.optBoolean("pending", false) != true) {
+                val metricScope = "${permissionState.optBoolean("steps_read_granted")}:${permissionState.optBoolean("run_read_granted")}"
+                if (metricScope != lastMetricScope) {
+                    lastMetricScope = metricScope
+                    metricScopeChanged = true
+                    foregroundSyncEngine.invalidatePermissionScope()
+                }
+            }
             if (enqueueNativeSync) {
-                val physicalGranted = permissionState?.optBoolean("physical_activity_granted", false) == true
-                val healthGranted = permissionState?.optBoolean("health_connect_granted", false) == true
-                val coreReady = activityPrerequisitesPayload(triggerEvidenceRefresh = false).optBoolean("ready", false) &&
-                    physicalGranted && healthGranted
-                if (coreReady && hasNativeSession()) foregroundSyncEngine.onAppForeground("app_resume") else foregroundSyncEngine.onAppBackground()
+                val coreReady = checked && !permissionState.optBoolean("pending", false) && permissionState.optBoolean("sync_permission_granted", false)
+                if (coreReady && hasNativeSession() && ChallengeWebViewActivity.isInForeground) {
+                    foregroundSyncEngine.onAppForeground("app_resume")
+                    if (metricScopeChanged) foregroundSyncEngine.requestForegroundSync("permission_scope_changed")
+                } else foregroundSyncEngine.onAppBackground()
             }
             if (notifyJavascript) onNotifyJavascript(checkedPayload)
             if (notifyJavascript) {
                 runCatching { onPrerequisitesJavascript(activityPrerequisitesPayload(triggerEvidenceRefresh = false).toString()) }
             }
+            // Evidence is scheduled only after a confirmed aggregate by the sync callback.
+            if (forceSourceEvidence && metricScopeChanged) stepSourceEvidenceChecked.set(false)
         }
     }
 
@@ -754,9 +791,13 @@ class ChallengeAppBridge(
                     withContext(Dispatchers.IO) { client.permissionController.getGrantedPermissions() }
                 }
             }
+        } catch (error: TimeoutCancellationException) {
+            throw IOException("Не удалось вовремя проверить разрешения Health Connect.", error)
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Throwable) {
             logError("permissions:getGranted:error", error)
-            emptySet()
+            throw IOException("Не удалось проверить разрешения Health Connect.", error)
         }
     }
 
@@ -805,7 +846,7 @@ class ChallengeAppBridge(
         else -> null
     }
 
-    private fun activityPrerequisitesPayload(triggerEvidenceRefresh: Boolean = true): JSONObject {
+    private fun activityPrerequisitesPayload(@Suppress("UNUSED_PARAMETER") triggerEvidenceRefresh: Boolean = true): JSONObject {
         val status = sdkStatus()
         val hcAvailable = status == HealthConnectClient.SDK_AVAILABLE
         val hcUpdateRequired = status == HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED
@@ -852,13 +893,8 @@ class ChallengeAppBridge(
         val distanceSourceReady = hcAvailable && (distanceObserved || knownProviderPrepared)
         val exerciseSourceReady = hcAvailable && (exerciseObserved || knownProviderPrepared)
 
-        if (triggerEvidenceRefresh && hcAvailable && externalRequired && !knownProviderPrepared && !stepSourceEvidenceChecked.get() && healthConnectGrantedFromCache()) {
-            healthClient?.let {
-                bridgeScope.launch {
-                    refreshActivitySourceEvidenceAndNotify()
-                }
-            }
-        }
+        // The evidence callback runs after a confirmed aggregate. Prerequisite
+        // inspection must never make an additional provider read.
 
         val missing = JSONArray()
         if (!hcAvailable) missing.put("health_connect")
@@ -866,8 +902,8 @@ class ChallengeAppBridge(
 
         return JSONObject()
             .put("platform", "android")
-            .put("ready", hcAvailable && stepSourceReady)
-            .put("blocking", !(hcAvailable && stepSourceReady))
+            .put("ready", hcAvailable)
+            .put("blocking", !hcAvailable)
             .put("health_connect", JSONObject()
                 .put("status", when { hcAvailable -> "available"; hcUpdateRequired -> "install_or_update_required"; else -> "unsupported" })
                 .put("available", hcAvailable)
@@ -943,26 +979,29 @@ class ChallengeAppBridge(
         message: String,
         backgroundSupported: Boolean = healthRepository.isBackgroundReadAvailable(),
         backgroundGranted: Boolean = false,
+        metricPermissions: Set<String> = if (granted) healthRepository.dataPermissions else emptySet(),
     ): String {
         return JSONObject()
             .put("available", available)
             .put("state_checked", permissionStateChecked.get())
+            .put("installation_id", activityInstallationId)
+            .put("physical_activity_pending", physicalPermissionInProgress.get())
+            .put("background_read_pending", permissionFlowInProgress.get() && permissionRequestStage.get() == PermissionRequestStage.BACKGROUND)
             .put("granted", granted)
             .put("pending", pending)
             .put("message", message)
             .put("physical_activity_granted", isActivityRecognitionGranted())
             .put("health_connect_granted", granted)
+            .put("steps_read_granted", metricPermissions.contains(healthRepository.stepsReadPermission))
+            .put("run_read_granted", metricPermissions.containsAll(setOf(healthRepository.distanceReadPermission, healthRepository.exerciseReadPermission)))
+            .put("sync_permission_granted", available && healthRepository.canReadAnyMetric(metricPermissions))
             .put("health_connect_available", sdkStatus() == HealthConnectClient.SDK_AVAILABLE)
             .put("background_read_supported", backgroundSupported)
             .put("background_read_granted", backgroundGranted)
             .put("notification_required", notificationPermissionRequired())
             .put("notification_granted", notificationPermissionGranted())
             .put("notification_pending", notificationPermissionInProgress.get())
-            .put("setup_permissions_ready",
-                isActivityRecognitionGranted() &&
-                    granted &&
-                    (!backgroundSupported || backgroundGranted) &&
-                    notificationPermissionGranted())
+            .put("setup_permissions_ready", available && healthRepository.canReadAnyMetric(metricPermissions))
             .put("known_health_apps", knownHealthApps())
             .put("manufacturer", Build.MANUFACTURER)
             .put("model", Build.MODEL)
@@ -1047,7 +1086,7 @@ class ChallengeAppBridge(
             "getPermissionState" -> getPermissionState()
             "requestActivityPermissions" -> requestActivityPermissions()
             "requestPhysicalActivityPermission" -> requestPhysicalActivityPermission()
-            "requestHealthSourcePermissions" -> requestHealthSourcePermissions()
+            "requestHealthSourcePermissions" -> requestHealthSourcePermissions(args.optString(0, "all"))
             "requestBackgroundReadPermission" -> requestBackgroundReadPermission()
             "requestNotificationPermission" -> requestNotificationPermission()
             "getLiveActivitySnapshot" -> getLiveActivitySnapshot()

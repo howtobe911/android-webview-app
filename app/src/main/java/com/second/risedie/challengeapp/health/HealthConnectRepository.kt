@@ -92,7 +92,10 @@ class HealthConnectRepository(
         clientOrNull()?.permissionController?.getGrantedPermissions() ?: emptySet()
     }
 
-    suspend fun hasPermissions(): Boolean = grantedPermissions().containsAll(dataPermissions)
+    fun canReadAnyMetric(granted: Set<String>): Boolean = granted.contains(stepsReadPermission) ||
+        granted.containsAll(setOf(distanceReadPermission, exerciseReadPermission))
+
+    suspend fun hasPermissions(): Boolean = canReadAnyMetric(grantedPermissions())
 
     /**
      * Diagnostic-only evidence for legacy devices that need an external Health Connect writer.
@@ -205,10 +208,12 @@ class HealthConnectRepository(
         val client = clientOrNull()
             ?: return@withContext emptyPayload("Health Connect недоступен.")
         val granted = grantedPermissions()
-        if (granted.intersect(dataPermissions).isEmpty()) {
+        if (!canReadAnyMetric(granted)) {
             return@withContext emptyPayload("Разрешения Health Connect не выданы.")
         }
 
+        val expectSteps = granted.contains(stepsReadPermission)
+        val expectRun = granted.containsAll(setOf(distanceReadPermission, exerciseReadPermission))
         var bestStepsSnapshot: SyncSnapshot? = null
         var bestRunSnapshot: SyncSnapshot? = null
         var previousCompleteSnapshot: SyncSnapshot? = null
@@ -276,7 +281,9 @@ class HealthConnectRepository(
                 break
             }
 
-            if (candidate.diagnostics.readComplete) {
+            // Stability is evaluated only for the metrics actually authorized.
+            if ((!expectSteps || candidate.diagnostics.stepsReadSuccess) &&
+                (!expectRun || candidate.diagnostics.runReadSuccess)) {
                 val previous = previousCompleteSnapshot
                 stableCompleteReads = if (
                     previous != null &&
@@ -310,6 +317,8 @@ class HealthConnectRepository(
         val runSnapshot = bestRunSnapshot
         if (stepsSnapshot == null && runSnapshot == null) {
             return@withContext emptyPayload("Health Connect не вернул ни одной достоверной метрики.").apply {
+                put("read_failed", true)
+                put("provider_quota_exceeded", quotaExceeded)
                 if (allWarnings.isNotEmpty()) put("warnings", allWarnings.toList().toJsonArray())
             }
         }
@@ -1505,6 +1514,7 @@ class HealthConnectRepository(
         .put("preferred_source", "health_connect")
         .put("provider", providerPayload())
         .put("message", message)
+        .put("read_failed", true)
 
     private fun providerPayload(): JSONObject = JSONObject()
         .put("type", "health_connect")

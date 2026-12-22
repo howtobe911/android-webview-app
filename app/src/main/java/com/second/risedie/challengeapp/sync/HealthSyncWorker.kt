@@ -15,6 +15,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.second.risedie.challengeapp.ui.ChallengeWebViewActivity
+import com.second.risedie.challengeapp.health.HealthConnectRepository
 import com.second.risedie.challengeapp.security.NativeAuthSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
@@ -52,6 +53,12 @@ class HealthSyncWorker(
             .put("started_at", Instant.now().toString()))
 
         return try {
+            val repository = HealthConnectRepository(applicationContext)
+            if (!appForeground && (!repository.isBackgroundReadAvailable()
+                    || !repository.grantedPermissions().contains(repository.backgroundReadPermission))) {
+                logger.info(sessionId, COMPONENT, "background_read_not_authorized")
+                return Result.success() // Foreground reads remain available.
+            }
             val syncResult = coordinator.sync("work_manager", sessionId)
             coroutineContext.ensureActive()
             if (generation != NativeAuthSession.sessionGeneration() || HealthSyncConfigStore(applicationContext).load() == null) {
@@ -59,8 +66,8 @@ class HealthSyncWorker(
             }
             val resultType = syncResult.optString("type", "unknown")
             val workResult = when (resultType) {
-                "success", "queued", "throttled", "no_data", "no_permissions", "not_configured", "unavailable", "quota_cooldown" -> "success"
-                "transient_failure" -> "retry"
+                "success", "throttled", "no_data", "no_permissions", "not_configured", "unavailable", "quota_cooldown" -> "success"
+                "queued", "partial_sync", "transient_failure", "read_failed" -> "retry"
                 "failed" -> "failure"
                 else -> "failure"
             }

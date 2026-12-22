@@ -82,6 +82,16 @@ class HealthSyncApiClient(
         getJson("${config.apiBase}/api/v1/me/sources/sync-status/$batchId", config.token, sessionId, "sync_status")
             .optJSONObject("data")?.optString("processing_status", "processing") ?: "processing"
 
+    /** Receipt semantics are versioned by fields, not by an HTTP 202 or source timestamp. */
+    internal fun fetchAggregateReceipt(config: HealthSyncConfig, batchId: Long, serverDay: String, sessionId: String): AggregateReceiptVerifier.Proof {
+        val data = getJson("${config.apiBase}/api/v1/me/sources/sync-status/$batchId", config.token, sessionId, "aggregate_receipt")
+            .optJSONObject("data")
+        return AggregateReceiptVerifier.proof(data, batchId, config.sourceId, serverDay)
+    }
+
+    fun fetchAggregateReceiptStatus(config: HealthSyncConfig, batchId: Long, serverDay: String, sessionId: String): String =
+        fetchAggregateReceipt(config, batchId, serverDay, sessionId).status
+
     fun reportDetailProgress(config: HealthSyncConfig, requestId: Long, state: String, errorCode: String?, sessionId: String) {
         // Optional diagnostics must never prevent delivery of actual evidence.
         runCatching {
@@ -144,12 +154,14 @@ class HealthSyncApiClient(
                     continue
                 }
                 if (batchId > 0L) {
-                    val processingStatus = fetchSyncStatus(config, batchId, sessionId)
+                    val processingStatus = if (body.optString("kind") == "health_connect_aggregate")
+                        fetchAggregateReceiptStatus(config, batchId, item.optString("server_day"), sessionId)
+                    else fetchSyncStatus(config, batchId, sessionId)
                     when (processingStatus) {
                         "processed", "detail_pending" -> {
                             if (body.optString("kind") == "health_connect_aggregate") {
                                 cadence.updateReceiptStatus(config.sourceId, item.optString("server_day"),
-                                    body.optJSONArray("records") ?: JSONArray(), processingStatus)
+                                    body.optJSONArray("records") ?: JSONArray(), processingStatus, batchId)
                                 logger.info(sessionId, COMPONENT, "aggregate_processing_confirmed", JSONObject()
                                     .put("batch_id", batchId).put("processing_status", processingStatus))
                             }
@@ -159,7 +171,7 @@ class HealthSyncApiClient(
                         "rejected", "failed" -> {
                             if (body.optString("kind") == "health_connect_aggregate") {
                                 cadence.updateReceiptStatus(config.sourceId, item.optString("server_day"),
-                                    body.optJSONArray("records") ?: JSONArray(), processingStatus)
+                                    body.optJSONArray("records") ?: JSONArray(), processingStatus, batchId)
                             }
                             logger.warn(sessionId, COMPONENT, "outbox_processing_rejected", JSONObject()
                                 .put("batch_id", batchId).put("processing_status", processingStatus))

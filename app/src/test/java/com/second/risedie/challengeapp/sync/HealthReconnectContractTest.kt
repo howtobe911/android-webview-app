@@ -17,7 +17,7 @@ class HealthReconnectContractTest {
         val activity = source("ui/ChallengeWebViewActivity.kt")
         val monitor = source("sync/HealthNetworkRecoveryMonitor.kt")
         assertTrue(activity.contains("networkRecoveryMonitor.start()"))
-        assertTrue(activity.contains("override fun onDestroy() {\n        networkRecoveryMonitor.stop()"))
+        assertTrue(activity.substringAfter("override fun onDestroy()").contains("networkRecoveryMonitor.stop()"))
         assertTrue(activity.contains("requestForegroundSync(\"network_restored\")"))
         assertTrue(monitor.contains("registerDefaultNetworkCallback"))
         assertTrue(monitor.contains("NET_CAPABILITY_VALIDATED"))
@@ -25,21 +25,23 @@ class HealthReconnectContractTest {
     }
 
     @Test fun bootAndConfigurationQueueRecovery() {
-        val manifest = File("app/src/main/AndroidManifest.xml").readText()
+        val manifest = sequenceOf(File("app/src/main/AndroidManifest.xml"), File("src/main/AndroidManifest.xml")).first { it.isFile }.readText()
         assertTrue(manifest.contains("RECEIVE_BOOT_COMPLETED"))
         assertTrue(manifest.contains("HealthBootReceiver"))
         assertTrue(source("sync/HealthBootReceiver.kt").contains("HealthSyncWorker.enqueueImmediate(context)"))
-        assertTrue(source("bridge/ChallengeAppBridge.kt").contains("HealthSyncWorker.enqueueImmediate(context)"))
+        assertTrue(source("bridge/ChallengeAppBridge.kt").contains("HealthSyncWorker.enqueuePeriodic(context)"))
+        assertTrue(source("bridge/ChallengeAppBridge.kt").contains("foregroundSyncEngine.startForegroundLoop()"))
     }
 
-    @Test fun historicalDetailPollPrecedesCurrentDayRead() {
+    @Test fun currentDayUploadPrecedesHistoricalDetailPoll() {
         val coordinator = source("sync/HealthSyncCoordinator.kt")
-        assertTrue(coordinator.indexOf("postPendingDetailRequests(config, syncWindow, sessionId)") <
-            coordinator.indexOf("buildFreshServerWindowSyncPayload"))
+        assertTrue(coordinator.indexOf("apiClient.postSourceSync(config, body, syncWindow.serverDay, sessionId)") <
+            coordinator.indexOf("val detailAttempt = runCatching"))
         assertFalse(coordinator.contains("filter { it.activity_date == syncWindow.serverDay }"))
     }
 
-    private fun source(relative: String): String = File(
-        "app/src/main/java/com/second/risedie/challengeapp/" + relative
-    ).readText()
+    private fun source(relative: String): String = sequenceOf(
+        File("app/src/main/java/com/second/risedie/challengeapp/" + relative),
+        File("src/main/java/com/second/risedie/challengeapp/" + relative),
+    ).first { it.isFile }.readText()
 }

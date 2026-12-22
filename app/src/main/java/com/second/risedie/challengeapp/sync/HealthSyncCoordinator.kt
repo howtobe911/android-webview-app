@@ -47,26 +47,6 @@ class HealthSyncCoordinator(context: Context) {
             .put("api_host", runCatching { java.net.URL(config.apiBase).host }.getOrDefault("invalid"))
             .put("source_id", config.sourceId))
 
-        val quotaDelay = quotaGuard.remainingMillis()
-        if (quotaDelay > 0L) {
-            // HC provider quota must not block already measured and durably
-            // queued activity from reaching the backend over the network.
-            val flush = runCatching { apiClient.retryPendingSourceSync(config, sessionId) }
-            flush.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-            flush.onFailure { logger.warn(sessionId, "api_client", "quota_outbox_delivery_pending", error = it) }
-            logger.info(sessionId, "health_reader", "quota_cooldown_active", JSONObject()
-                .put("retry_after_ms", quotaDelay))
-            return@withContext JSONObject()
-                .put("type", "quota_cooldown")
-                .put("success", false)
-                .put("fresh", false)
-                .put("reason", reason)
-                .put("request_id", sessionId)
-                .put("retry_after_ms", quotaDelay)
-                .put("outbox_retry_pending", flush.isFailure)
-                .put("synced_at", Instant.now().toString())
-        }
-
         val sdkStatus = repository.sdkStatus()
         logger.info(sessionId, "health_reader", "sdk_status", JSONObject().put("status", sdkStatus))
         if (sdkStatus != HealthConnectClient.SDK_AVAILABLE) {
@@ -80,6 +60,8 @@ class HealthSyncCoordinator(context: Context) {
             .put("data_permissions_granted", granted.containsAll(repository.dataPermissions))
             .put("steps_permission", canReadSteps)
             .put("run_permission", canReadRun))
+        val permissionScope = "$canReadSteps:$canReadRun"
+        cadence.updatePermissionScope(config.sourceId, canReadSteps, canReadRun)
         if (!canReadSteps && !canReadRun) {
             return@withContext failure("no_permissions", reason, sessionId, "Health Connect reading permissions are missing")
         }
@@ -93,25 +75,63 @@ class HealthSyncCoordinator(context: Context) {
             // will be retried on the next pass.
             val replay = runCatching { apiClient.retryPendingSourceSync(config, sessionId) }
             replay.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-            replay.onFailure { logger.warn(sessionId, "api_client", "outbox_replay_deferred_current_read_continues", error = it) }
+            val quotaDelay = quotaGuard.remainingMillis()
+            replay.onFailure {
+                logger.warn(sessionId, "api_client", if (quotaDelay > 0L) "quota_outbox_delivery_pending" else "outbox_replay_deferred_current_read_continues", error = it)
+            }
 
             // All entry points share this persisted two-minute guard. Manual
             // refresh bypasses it; a new UTC day always starts a fresh read.
-            if (reason != "manual_refresh" && cadence.readIsRecent(config.sourceId, syncWindow.serverDay)) {
-                val confirmed = cadence.recentProcessedRead(config.sourceId, syncWindow.serverDay)
+            if ((reason != "manual_refresh" || quotaDelay > 0L) && cadence.readIsRecent(config.sourceId, syncWindow.serverDay)) {
+                val receipt = cadence.currentReadReceipt(config.sourceId, syncWindow.serverDay)
+                var proof = receipt?.let { refreshAggregateReceipt(config, syncWindow.serverDay, it.batchId, permissionScope, sessionId) } ?: AggregateReceiptVerifier.Proof("not_confirmed")
+                // Detail verification may finish after the encrypted outbox has already
+                // removed its delivered packet. Poll this exact receipt independently
+                // of both the provider read cadence and the 15-minute aggregate heartbeat.
+                if (receipt != null && proof.status == "detail_pending" && quotaDelay <= 0L &&
+                    !cadence.detailPollIsRecent(config.sourceId, syncWindow.serverDay)) {
+                    cadence.noteDetailPoll(config.sourceId, syncWindow.serverDay)
+                    val attempt = runCatching { postPendingDetailRequests(config, syncWindow, sessionId) }
+                    attempt.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+                    proof = refreshAggregateReceipt(config, syncWindow.serverDay, receipt.batchId, permissionScope, sessionId)
+                }
+                val status = proof.status
+                val confirmed = receipt != null && proof.complete(permissionScope)
+                val type = when {
+                    confirmed -> "success"
+                    status == "processed" || (status == "rejected" && proof.hasConfirmedMetric()) -> "partial_sync"
+                    status in setOf("rejected", "failed") -> "failed"
+                    receipt != null -> "queued"
+                    quotaDelay > 0L -> "quota_cooldown"
+                    else -> "throttled"
+                }
                 logger.info(sessionId, COMPONENT, "provider_read_throttled", JSONObject()
                     .put("reason", reason).put("read_interval_ms", HealthSyncCadence.READ_INTERVAL_MS)
                     .put("server_processed", confirmed))
                 return@withContext JSONObject()
-                    .put("type", if (confirmed) "success" else "throttled")
+                    .put("type", type)
                     .put("success", confirmed)
                     .put("fresh", confirmed)
                     .put("request_id", sessionId)
                     .put("reason", reason)
                     .put("server_day", syncWindow.serverDay)
-                    .put("server_processing_status", if (confirmed) "processed" else "not_confirmed")
-                    .put("should_reload_snapshot", confirmed)
+                    .put("server_processing_status", status)
+                    .put("aggregate_batch_id", receipt?.batchId ?: JSONObject.NULL)
+                    .put("receipt_verified", confirmed)
+                    .put("metric_proof_version", proof.version)
+                    .put("metric_results", proof.toJson())
+                    .put("permission_scope", permissionScope)
+                    .put("read_throttled", true)
+                    .put("source_id", config.sourceId)
+                    .put("retry_after_ms", if (confirmed) 0L else if (type == "partial_sync") maxOf(HealthSyncCadence.READ_INTERVAL_MS, quotaDelay) else if (receipt != null) 15_000L else quotaDelay)
+                    .put("should_reload_snapshot", confirmed || proof.hasConfirmedMetric())
                     .put("synced_at", Instant.now().toString())
+            }
+            if (quotaDelay > 0L) {
+                logger.info(sessionId, "health_reader", "quota_cooldown_active", JSONObject().put("retry_after_ms", quotaDelay))
+                return@withContext failure("quota_cooldown", reason, sessionId, "Health Connect provider quota cooldown")
+                    .put("source_id", config.sourceId).put("retry_after_ms", quotaDelay)
+                    .put("outbox_retry_pending", replay.isFailure)
             }
 
             logger.info(sessionId, "health_reader", "read_started", JSONObject()
@@ -142,7 +162,7 @@ class HealthSyncCoordinator(context: Context) {
                 .put("window_to_utc", syncWindow.windowToUtc.toString()))
 
             val batches = payload.optJSONArray("batches") ?: JSONArray()
-            if (!providerQuotaExceeded) {
+            if (!payload.optBoolean("read_failed", false)) {
                 var currentAggregate: JSONArray? = null
                 for (index in 0 until batches.length()) {
                     val batch = batches.optJSONObject(index) ?: continue
@@ -151,7 +171,7 @@ class HealthSyncCoordinator(context: Context) {
                         break
                     }
                 }
-                cadence.noteRead(config.sourceId, syncWindow.serverDay, currentAggregate)
+                if (currentAggregate != null) cadence.noteRead(config.sourceId, syncWindow.serverDay, currentAggregate)
             }
             if (batches.length() == 0) {
                 logger.info(sessionId, "health_reader", "no_current_batches_detail_requests_still_checked")
@@ -166,9 +186,7 @@ class HealthSyncCoordinator(context: Context) {
 
             var lastAggregateBatchId = 0L
             var lastAggregateRecords: JSONArray? = null
-            var aggregateAlreadyProcessed = false
             var aggregateUploadPending = false
-            var skippedAggregateStatus = "not_posted"
             for (index in 0 until batches.length()) {
                 val batch = batches.optJSONObject(index) ?: continue
                 val kind = batch.optString("kind")
@@ -181,14 +199,17 @@ class HealthSyncCoordinator(context: Context) {
 
                 if (kind == "health_connect_aggregate" &&
                     cadence.aggregateIsRecent(config.sourceId, syncWindow.serverDay, records)) {
-                    aggregateAlreadyProcessed = cadence.aggregateWasProcessed(config.sourceId, syncWindow.serverDay, records)
-                    aggregateUploadPending = !aggregateAlreadyProcessed
-                    skippedAggregateStatus = cadence.aggregateStatus(config.sourceId, syncWindow.serverDay, records)
-                    logger.info(sessionId, "payload_builder", "unchanged_aggregate_skipped", JSONObject()
-                        .put("heartbeat_interval_ms", HealthSyncCadence.HEARTBEAT_INTERVAL_MS)
-                        .put("server_processed", aggregateAlreadyProcessed)
-                        .put("records_count", records.length()))
-                    continue
+                    val existing = cadence.receiptForRecords(config.sourceId, syncWindow.serverDay, records)
+                    if (existing != null) {
+                        lastAggregateBatchId = existing.batchId
+                        lastAggregateRecords = records
+                        aggregateUploadPending = existing.status != "processed"
+                        logger.info(sessionId, "payload_builder", "unchanged_aggregate_skipped", JSONObject()
+                            .put("heartbeat_interval_ms", HealthSyncCadence.HEARTBEAT_INTERVAL_MS)
+                            .put("batch_id", existing.batchId)
+                            .put("records_count", records.length()))
+                        continue
+                    }
                 }
 
                 val body = buildSourceSyncBody(config.sourceId, batch, payload, syncWindow)
@@ -222,21 +243,25 @@ class HealthSyncCoordinator(context: Context) {
             // Unverified historical details never block today's HTTP upload.
             // The 202 importer runs asynchronously: wait briefly before the
             // FIRST request fetch, rather than fetching every request twice.
-            val aggregateProcessingStatus = if (lastAggregateBatchId > 0L) {
-                val processing = runCatching { awaitAggregateProcessing(config, lastAggregateBatchId, sessionId) }
+            var aggregateProof = if (lastAggregateBatchId > 0L) {
+                val processing = runCatching { awaitAggregateProcessing(config, syncWindow.serverDay, lastAggregateBatchId, sessionId) }
                 processing.exceptionOrNull()?.let { if (it is CancellationException) throw it }
                 processing.onFailure { logger.warn(sessionId, "api_client", "aggregate_confirmation_deferred", error = it) }
-                processing.getOrNull() ?: "processing"
-            } else skippedAggregateStatus
+                processing.getOrNull() ?: AggregateReceiptVerifier.Proof("processing")
+            } else AggregateReceiptVerifier.Proof("not_posted")
+            var aggregateProcessingStatus = aggregateProof.status
             if (lastAggregateBatchId > 0L && lastAggregateRecords != null) {
                 cadence.updateReceiptStatus(config.sourceId, syncWindow.serverDay,
-                    lastAggregateRecords, aggregateProcessingStatus)
+                    lastAggregateRecords, aggregateProof.cadenceStatus(permissionScope), lastAggregateBatchId)
             }
             val detailAttempt = runCatching {
                 if (quotaGuard.remainingMillis() > 0L) {
                     logger.info(sessionId, "detail_requests", "deferred_provider_quota_cooldown")
                     JSONObject().put("deferred_quota", true)
-                } else postPendingDetailRequests(config, syncWindow, sessionId)
+                } else {
+                    cadence.noteDetailPoll(config.sourceId, syncWindow.serverDay)
+                    postPendingDetailRequests(config, syncWindow, sessionId)
+                }
             }
             val detailError = detailAttempt.exceptionOrNull()
             if (detailError is CancellationException) throw detailError
@@ -257,10 +282,20 @@ class HealthSyncCoordinator(context: Context) {
                 totals = recovered.optJSONObject("authoritative_totals")?.takeIf { it.length() > 0 } ?: totals
             }
 
-            // Preserve the original no-data contract if neither the current-day
-            // read nor the historical detail recovery had anything to upload.
-            if (batches.length() == 0 && posted == 0) {
-                return@withContext noData(reason, sessionId, syncWindow, payload.optString("message", "Health Connect returned no records"))
+            // A detail response may have just finalized the aggregate. Recheck
+            // the original receipt, not the detail receipt, without a new HC read.
+            if (lastAggregateBatchId > 0L && aggregateProcessingStatus in setOf("processing", "detail_pending")) {
+                aggregateProof = refreshAggregateReceipt(config, syncWindow.serverDay, lastAggregateBatchId, permissionScope, sessionId)
+                aggregateProcessingStatus = aggregateProof.status
+            }
+
+            // An absent current aggregate is a read failure, not a successful empty measurement.
+            // A historical detail receipt cannot confirm today's read.
+            if (payload.optBoolean("read_failed", false) || batches.length() == 0) {
+                return@withContext failure(if (providerQuotaExceeded) "quota_cooldown" else "read_failed", reason, sessionId, payload.optString("message", "Health Connect не вернул достоверную метрику"))
+                    .put("source_id", config.sourceId)
+                    .put("server_day", syncWindow.serverDay)
+                    .put("retry_after_ms", quotaRetryAfterMs)
                     .put("detail_verification_pending_retry", detailError != null || (detailResult?.optInt("failed_requests", 0) ?: 0) > 0)
                     .put("detail_verification_retryable", (detailError?.let { isTransientFailure(it) } ?: false) || (detailResult?.optBoolean("retryable", false) ?: false))
                     .put("detail_verification_requests", detailResult?.optInt("pending_requests", 0) ?: 0)
@@ -269,22 +304,21 @@ class HealthSyncCoordinator(context: Context) {
 
             val sourceSyncHttpStatus = apiClient.sourceSyncHttpCode()
             val requestDelivered = sourceSyncHttpStatus != null && sourceSyncHttpStatus in 200..299
-            val serverProcessingQueued = sourceSyncHttpStatus == 202 || aggregateUploadPending
+            val serverProcessingQueued = lastAggregateBatchId > 0L && aggregateProcessingStatus in setOf("processing", "detail_pending", "legacy_unknown")
             // A 202 response is only an enqueue ACK: neither the user's totals
             // nor the successful-sync timestamp may advance before processing.
             // Detail or day-close acknowledgements must never masquerade as
             // confirmation that the current Health Connect aggregate imported.
-            val serverConfirmed = if (lastAggregateBatchId > 0L || aggregateAlreadyProcessed || aggregateUploadPending) {
-                aggregateProcessingStatus == "processed"
-            } else accepted > 0 || duplicate > 0 || currentState != null
+            val serverConfirmed = lastAggregateBatchId > 0L && aggregateProof.complete(permissionScope)
             val type = when {
-                aggregateProcessingStatus in setOf("rejected", "failed") -> "failed"
                 serverConfirmed -> "success"
-                posted > 0 || serverProcessingQueued -> "queued"
-                else -> "no_data"
+                aggregateProcessingStatus == "processed" || (aggregateProcessingStatus == "rejected" && aggregateProof.hasConfirmedMetric()) -> "partial_sync"
+                aggregateProcessingStatus in setOf("rejected", "failed") -> "failed"
+                lastAggregateBatchId > 0L || aggregateUploadPending -> "queued"
+                else -> "read_failed"
             }
             val fresh = type == "success"
-            val serverAccepted = serverConfirmed || serverProcessingQueued
+            val serverAccepted = serverConfirmed || serverProcessingQueued || aggregateProof.hasConfirmedMetric()
             val serverStateChanged = accepted > 0
             val result = JSONObject()
                 .put("type", type)
@@ -292,7 +326,13 @@ class HealthSyncCoordinator(context: Context) {
                 .put("fresh", fresh)
                 .put("request_id", sessionId)
                 .put("reason", reason)
+                .put("source_id", config.sourceId)
                 .put("server_day", syncWindow.serverDay)
+                .put("aggregate_batch_id", if (lastAggregateBatchId > 0L) lastAggregateBatchId else JSONObject.NULL)
+                .put("receipt_verified", serverConfirmed)
+                .put("metric_proof_version", aggregateProof.version)
+                .put("metric_results", aggregateProof.toJson())
+                .put("permission_scope", permissionScope)
                 .put("server_timezone", "UTC")
                 .put("window_from_utc", syncWindow.windowFromUtc.toString())
                 .put("window_to_utc", syncWindow.windowToUtc.toString())
@@ -307,7 +347,7 @@ class HealthSyncCoordinator(context: Context) {
                 .put("run_meters", if (payloadSummary.has("run_meters")) payloadSummary.optDouble("run_meters") else JSONObject.NULL)
                 .put("records_count", payloadSummary.optInt("records_count", 0))
                 .put("provider_quota_exceeded", providerQuotaExceeded)
-                .put("retry_after_ms", quotaRetryAfterMs)
+                .put("retry_after_ms", if (type == "partial_sync") maxOf(HealthSyncCadence.READ_INTERVAL_MS, quotaRetryAfterMs) else quotaRetryAfterMs)
                 .put("http_status", sourceSyncHttpStatus ?: JSONObject.NULL)
                 .put("last_http_status", apiClient.lastHttpCode() ?: JSONObject.NULL)
                 .put("request_delivered", requestDelivered)
@@ -318,7 +358,7 @@ class HealthSyncCoordinator(context: Context) {
                 .put("server_updated", serverStateChanged)
                 .put("authoritative_totals", totals ?: JSONObject())
                 .put("current_state", currentState ?: JSONObject())
-                .put("should_reload_snapshot", fresh)
+                .put("should_reload_snapshot", fresh || aggregateProof.hasConfirmedMetric())
                 .put("synced_at", Instant.now().toString())
 
             logger.info(sessionId, COMPONENT, "sync_completed", JSONObject()
@@ -547,19 +587,31 @@ class HealthSyncCoordinator(context: Context) {
             .put("current_state", lastData.optJSONObject("current_state") ?: JSONObject())
     }
 
-    private suspend fun awaitAggregateProcessing(config: HealthSyncConfig, batchId: Long, sessionId: String): String {
+    private fun refreshAggregateReceipt(config: HealthSyncConfig, serverDay: String, batchId: Long, permissionScope: String, sessionId: String): AggregateReceiptVerifier.Proof {
+        val proof = try {
+            apiClient.fetchAggregateReceipt(config, batchId, serverDay, sessionId)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            logger.warn(sessionId, "api_client", "aggregate_receipt_unconfirmed", error = error)
+            return AggregateReceiptVerifier.Proof("processing")
+        }
+        cadence.refreshReceiptStatus(config.sourceId, serverDay, batchId, proof.cadenceStatus(permissionScope))
+        return proof
+    }
+
+    private suspend fun awaitAggregateProcessing(config: HealthSyncConfig, serverDay: String, batchId: Long, sessionId: String): AggregateReceiptVerifier.Proof {
         for (delayMs in listOf(0L, 250L, 500L, 1000L, 1500L, 2000L)) {
             if (delayMs > 0) delay(delayMs)
-            val status = apiClient.fetchSyncStatus(config, batchId, sessionId)
-            if (status != "processing") {
+            val proof = apiClient.fetchAggregateReceipt(config, batchId, serverDay, sessionId)
+            if (proof.status != "processing") {
                 logger.info(sessionId, "api_client", "aggregate_processing_finished", JSONObject()
-                    .put("batch_id", batchId).put("processing_status", status))
-                return status
+                    .put("batch_id", batchId).put("processing_status", proof.status))
+                return proof
             }
         }
-        // The encrypted outbox retains 202 until a later sync-status confirms it.
         logger.info(sessionId, "api_client", "aggregate_still_processing", JSONObject().put("batch_id", batchId))
-        return "processing"
+        return AggregateReceiptVerifier.Proof("processing")
     }
 
     private fun buildSourceSyncBody(

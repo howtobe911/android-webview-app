@@ -1,14 +1,15 @@
 package com.second.risedie.challengeapp.sync
 
 import android.content.Context
+import android.content.SharedPreferences
 import org.json.JSONArray
 import java.security.MessageDigest
 
 /** Shared, session-scoped read cadence and aggregate heartbeat for every sync entry point. */
-internal class HealthSyncCadence(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(
+internal class HealthSyncCadence(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(context.applicationContext.getSharedPreferences(
         HealthSyncConfigStore.PREFS, Context.MODE_PRIVATE,
-    )
+    ))
 
     fun readIsRecent(sourceId: Long, serverDay: String, nowMs: Long = System.currentTimeMillis()): Boolean =
         matches("last_read", sourceId, serverDay) && elapsedUnder("last_read", READ_INTERVAL_MS, nowMs)
@@ -19,14 +20,63 @@ internal class HealthSyncCadence(context: Context) {
             .putLong("last_read_ms", nowMs).putString("last_read_fingerprint", signature).apply()
     }
 
+    // Device-local authorization changes allow a new measurement immediately,
+    // without clearing earlier server receipts or disabling the normal quota guard.
+    fun invalidateReadScope() {
+        prefs.edit().remove("permission_scope").remove("last_read_ms").remove("last_read_fingerprint").apply()
+    }
+
+    fun updatePermissionScope(sourceId: Long, steps: Boolean, run: Boolean) {
+        val scope = "$sourceId:$steps:$run"
+        if (prefs.getString("permission_scope", null) != scope) {
+            prefs.edit().putString("permission_scope", scope).remove("last_read_ms").remove("last_read_fingerprint").apply()
+        }
+    }
+
+    data class AggregateReceipt(val batchId: Long, val status: String)
+
+    // The local receipt must correspond to the most recent current-window read.
+    // Once a scope changes, its fingerprint is cleared and the old receipt cannot
+    // be used as evidence until another read yields the same metric fingerprint.
+    fun currentReadReceipt(sourceId: Long, serverDay: String): AggregateReceipt? {
+        val signature = prefs.getString("last_read_fingerprint", null) ?: return null
+        if (!matches("last_read", sourceId, serverDay)) return null
+        return receiptForFingerprint(sourceId, serverDay, signature)
+    }
+
+    fun receiptForRecords(sourceId: Long, serverDay: String, records: JSONArray): AggregateReceipt? =
+        fingerprint(records)?.let { receiptForFingerprint(sourceId, serverDay, it) }
+
+    private fun receiptForFingerprint(sourceId: Long, serverDay: String, signature: String): AggregateReceipt? {
+        if (!matches("last_batch", sourceId, serverDay) ||
+            prefs.getString("last_batch_fingerprint", null) != signature) return null
+        val id = prefs.getLong("last_batch_id", 0L)
+        if (id <= 0L) return null
+        return AggregateReceipt(id, prefs.getString("last_batch_status", "processing") ?: "processing")
+    }
+
+    fun refreshReceiptStatus(sourceId: Long, serverDay: String, batchId: Long, status: String) {
+        if (!matches("last_batch", sourceId, serverDay) || prefs.getLong("last_batch_id", 0L) != batchId) return
+        if (status !in setOf("processing", "processed", "detail_pending", "rejected", "failed", "legacy_unknown", "partial")) return
+        prefs.edit().putString("last_batch_status", status).apply()
+    }
+
+    fun detailPollIsRecent(sourceId: Long, serverDay: String): Boolean =
+        matches("detail_poll", sourceId, serverDay) && elapsedUnder("detail_poll", READ_INTERVAL_MS, System.currentTimeMillis())
+
+    fun noteDetailPoll(sourceId: Long, serverDay: String) {
+        prefs.edit().putLong("detail_poll_source", sourceId).putString("detail_poll_day", serverDay)
+            .putLong("detail_poll_ms", System.currentTimeMillis()).apply()
+    }
+
     fun aggregateIsRecent(
         sourceId: Long,
         serverDay: String,
         records: JSONArray,
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean = matches("last_batch", sourceId, serverDay) &&
-        prefs.getString("last_batch_fingerprint", null) == fingerprint(records) &&
-        prefs.getString("last_batch_status", null) in setOf("processing", "processed", "detail_pending") &&
+        fingerprint(records) != null && prefs.getString("last_batch_fingerprint", null) == fingerprint(records) &&
+        receiptForRecords(sourceId, serverDay, records) != null && prefs.getString("last_batch_status", null) in setOf("processing", "processed", "detail_pending") &&
         elapsedUnder("last_batch", HEARTBEAT_INTERVAL_MS, nowMs)
 
     fun aggregateWasProcessed(sourceId: Long, serverDay: String, records: JSONArray): Boolean =
@@ -65,10 +115,11 @@ internal class HealthSyncCadence(context: Context) {
     }
 
     /** Update a persisted 202 receipt after outbox replay, without treating 202 as processing success. */
-    fun updateReceiptStatus(sourceId: Long, serverDay: String, records: JSONArray, status: String) {
-        if (status !in setOf("processed", "detail_pending", "failed", "rejected")) return
+    fun updateReceiptStatus(sourceId: Long, serverDay: String, records: JSONArray, status: String, batchId: Long? = null) {
+        if (status !in setOf("processed", "detail_pending", "failed", "rejected", "partial")) return
         if (!matches("last_batch", sourceId, serverDay) ||
-            prefs.getString("last_batch_fingerprint", null) != fingerprint(records)) return
+            prefs.getString("last_batch_fingerprint", null) != fingerprint(records) ||
+            (batchId != null && prefs.getLong("last_batch_id", 0L) != batchId)) return
         prefs.edit().putString("last_batch_status", status).apply()
     }
 

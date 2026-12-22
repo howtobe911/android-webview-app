@@ -23,7 +23,7 @@ class HealthSyncPipelineContractTest {
     @Test
     fun coordinatorMarks202AsQueuedRatherThanStateChanged() {
         val s = source("app/src/main/java/com/second/risedie/challengeapp/sync/HealthSyncCoordinator.kt")
-        assertTrue(s.contains("val serverProcessingQueued = sourceSyncHttpStatus == 202"))
+        assertTrue(s.contains("val serverProcessingQueued = lastAggregateBatchId > 0L"))
         assertTrue(s.contains("val serverStateChanged = accepted > 0"))
         assertTrue(s.contains(".put(\"server_processing_queued\", serverProcessingQueued)"))
     }
@@ -90,7 +90,7 @@ class HealthSyncPipelineContractTest {
         assertTrue(s.contains("isTransientFailure"))
         assertTrue(s.contains("Result.retry()"))
         assertTrue(s.contains("Result.failure()"))
-        assertTrue(s.contains("\"transient_failure\" -> \"retry\""))
+        assertTrue(s.contains("\"queued\", \"partial_sync\", \"transient_failure\", \"read_failed\" -> \"retry\""))
     }
 
     @Test
